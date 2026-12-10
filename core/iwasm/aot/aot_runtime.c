@@ -2582,6 +2582,40 @@ invoke_native_internal(WASMExecEnv *exec_env, void *func_ptr,
 }
 #endif /* end of OS_ENABLE_HW_BOUND_CHECK */
 
+/**
+ * Call an import function linked through wasm-c-api. The function pointer
+ * kept in module_inst->func_ptrs is a wasm-c-api callback rather than a native
+ * function, so it must not be called with the native calling convention.
+ * argv holds the parameters on entry and the results on return.
+ */
+static bool
+invoke_c_api_import(AOTModuleInstance *module_inst, uint32 func_idx,
+                    uint32 argc, uint32 *argv)
+{
+    AOTModule *aot_module = (AOTModule *)module_inst->module;
+    AOTImportFunc *import_func = aot_module->import_funcs + func_idx;
+    CApiFuncImport *c_api_func_import =
+        module_inst->c_api_func_imports
+            ? module_inst->c_api_func_imports + func_idx
+            : NULL;
+    char buf[96];
+
+    bh_assert(func_idx < aot_module->import_func_count);
+
+    if (!c_api_func_import || !c_api_func_import->func_ptr_linked) {
+        (void)snprintf(buf, sizeof(buf),
+                       "failed to call unlinked import function (%s, %s)",
+                       import_func->module_name, import_func->func_name);
+        aot_set_exception(module_inst, buf);
+        return false;
+    }
+
+    return wasm_runtime_invoke_c_api_native(
+        (WASMModuleInstanceCommon *)module_inst,
+        c_api_func_import->func_ptr_linked, import_func->func_type, argc, argv,
+        c_api_func_import->with_env_arg, c_api_func_import->env_arg);
+}
+
 #ifdef AOT_STACK_FRAME_DEBUG
 typedef void (*stack_frame_callback_t)(struct WASMExecEnv *exec_env);
 static stack_frame_callback_t aot_stack_frame_callback;
@@ -2610,6 +2644,7 @@ aot_call_function(WASMExecEnv *exec_env, AOTFunctionInstance *function,
                          ? function->u.func_import->func_ptr_linked
                          : function->u.func.func_ptr;
     void *attachment = NULL;
+    const char *signature = NULL;
 #if WASM_ENABLE_MULTI_MODULE != 0
     bh_list *sub_module_list_node = NULL;
     const char *sub_inst_name = NULL;
@@ -2671,10 +2706,24 @@ aot_call_function(WASMExecEnv *exec_env, AOTFunctionInstance *function,
 
     if (function->func_index < module->import_func_count) {
         attachment = function->u.func_import->attachment;
+        signature = function->u.func_import->signature;
     }
 
     /* Set exec env, so it can be later retrieved from instance */
     module_inst->cur_exec_env = exec_env;
+
+    if (function->is_import_func) {
+        AOTImportFunc *import_func = function->u.func_import;
+
+        if (import_func->call_conv_wasm_c_api)
+            return invoke_c_api_import(module_inst, function->func_index, argc,
+                                       argv);
+
+        if (import_func->call_conv_raw)
+            return wasm_runtime_invoke_native_raw(exec_env, func_ptr, func_type,
+                                                  import_func->signature,
+                                                  attachment, argv, argc, argv);
+    }
 
     if (ext_ret_count > 0) {
         uint32 cell_num = 0, i;
@@ -2724,8 +2773,8 @@ aot_call_function(WASMExecEnv *exec_env, AOTFunctionInstance *function,
 #endif
 
         ret = invoke_native_internal(exec_env, function->u.func.func_ptr,
-                                     func_type, NULL, attachment, argv1, argc,
-                                     argv);
+                                     func_type, signature, attachment, argv1,
+                                     argc, argv);
 
         if (!ret) {
 #ifdef AOT_STACK_FRAME_DEBUG
@@ -2797,7 +2846,7 @@ aot_call_function(WASMExecEnv *exec_env, AOTFunctionInstance *function,
         }
 #endif
 
-        ret = invoke_native_internal(exec_env, func_ptr, func_type, NULL,
+        ret = invoke_native_internal(exec_env, func_ptr, func_type, signature,
                                      attachment, argv, argc, argv);
 
         if (!ret) {
@@ -3285,10 +3334,6 @@ aot_invoke_native(WASMExecEnv *exec_env, uint32 func_idx, uint32 argc,
     AOTModuleInstance *module_inst =
         (AOTModuleInstance *)wasm_runtime_get_module_inst(exec_env);
     AOTModule *aot_module = (AOTModule *)module_inst->module;
-    CApiFuncImport *c_api_func_import =
-        module_inst->c_api_func_imports
-            ? module_inst->c_api_func_imports + func_idx
-            : NULL;
     uint32 *func_type_indexes = module_inst->func_type_indexes;
     uint32 func_type_idx = func_type_indexes[func_idx];
     AOTFuncType *func_type = (AOTFuncType *)aot_module->types[func_type_idx];
@@ -3308,9 +3353,10 @@ aot_invoke_native(WASMExecEnv *exec_env, uint32 func_idx, uint32 argc,
 #endif
 #endif
     import_func = aot_module->import_funcs + func_idx;
-    if (import_func->call_conv_wasm_c_api)
-        func_ptr =
-            c_api_func_import ? c_api_func_import->func_ptr_linked : NULL;
+    if (import_func->call_conv_wasm_c_api) {
+        ret = invoke_c_api_import(module_inst, func_idx, argc, argv);
+        goto fail;
+    }
 
     if (!func_ptr) {
         snprintf(buf, sizeof(buf),
@@ -3321,12 +3367,7 @@ aot_invoke_native(WASMExecEnv *exec_env, uint32 func_idx, uint32 argc,
     }
 
     attachment = import_func->attachment;
-    if (import_func->call_conv_wasm_c_api) {
-        ret = wasm_runtime_invoke_c_api_native(
-            (WASMModuleInstanceCommon *)module_inst, func_ptr, func_type, argc,
-            argv, c_api_func_import->with_env_arg, c_api_func_import->env_arg);
-    }
-    else if (!import_func->call_conv_raw) {
+    if (!import_func->call_conv_raw) {
         signature = import_func->signature;
 #if WASM_ENABLE_MULTI_MODULE != 0
         WASMModuleInstanceCommon *sub_inst = NULL;
@@ -3442,6 +3483,14 @@ aot_call_indirect(WASMExecEnv *exec_env, uint32 tbl_idx, uint32 table_elem_idx,
     if (func_idx < aot_module->import_func_count) {
         /* Call native function */
         import_func = aot_module->import_funcs + func_idx;
+        if (import_func->call_conv_wasm_c_api) {
+            ret = invoke_c_api_import(module_inst, func_idx, argc, argv);
+            if (!ret)
+                goto fail;
+
+            return true;
+        }
+
         signature = import_func->signature;
         attachment = import_func->attachment;
         if (import_func->call_conv_raw) {

@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 wamr_unit_test_suite_run_modes(wasm-c-api/base
-  MODES classic-interp fast-interp aot)
+  MODES classic-interp fast-interp llvm-jit aot)
 if(NOT WAMR_UNIT_TEST_SUITE_ENABLED)
   return()
 endif()
+
+# Only the aot run mode loads .aot files.  The llvm-jit mode links the AOT
+# runtime too, which sets WAMR_BUILD_AOT later, but it runs the .wasm files.
+wamr_unit_test_get_current_run_mode(_wasm_c_api_run_mode)
 
 # No WAMR_BUILD_* switch is set: the suite covers wasm_c_api.c with the default
 # feature set (no GC, ref types, SIMD, memory64 or libc-wasi).  The variants
@@ -33,11 +37,11 @@ set(unit_test_sources
 )
 
 add_executable(wasm_c_api_base_test ${unit_test_sources})
-target_link_libraries(wasm_c_api_base_test gtest_main)
+target_link_libraries(wasm_c_api_base_test ${LLVM_AVAILABLE_LIBS} gtest_main)
 
 # The cases load a fixture through one file name; the extension selects the
 # format of the current run mode.
-if(WAMR_BUILD_AOT EQUAL 1)
+if(_wasm_c_api_run_mode STREQUAL "aot")
   target_compile_definitions(wasm_c_api_base_test PRIVATE
     WASM_C_API_FIXTURE_EXT=".aot")
 else()
@@ -57,13 +61,13 @@ if(WAMR_BUILD_TARGET STREQUAL "X86_32")
   set(_wasm_c_api_aot_flags --target=i386)
 endif()
 
-foreach(_fixture simple empty global_import)
+foreach(_fixture simple empty global_import import_call import_call_native)
   wamr_unit_test_compile_wat_to_wasm(
     TARGET wasm_c_api_base_test
     SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/${_fixture}.wat
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${_fixture}.wasm
   )
-  if(WAMR_BUILD_AOT EQUAL 1)
+  if(_wasm_c_api_run_mode STREQUAL "aot")
     wamr_unit_test_compile_wasm_to_aot(
       TARGET wasm_c_api_base_test
       INPUT ${CMAKE_CURRENT_BINARY_DIR}/${_fixture}.wasm

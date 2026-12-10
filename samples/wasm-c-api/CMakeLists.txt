@@ -122,6 +122,12 @@ include (${SHARED_DIR}/utils/uncommon/shared_uncommon.cmake)
 set(MM_UTIL src/utils/multi_module_utils.c)
 # build executable for each .c
 list(APPEND EXAMPLES callback callback_chain empty_imports global hello hostref memory reflect table trap)
+# The import_call sample covers the running modes with the classic and fast
+# interpreter, AOT and LLVM JIT.  Fast JIT is not covered, and neither is
+# Multi-tier JIT, which enables it.
+if(NOT WAMR_BUILD_FAST_JIT EQUAL 1)
+  list(APPEND EXAMPLES import_call)
+endif()
 # FIXME enable both in the future
 #list(APPEND EXAMPLES clone threads)
 # FIXME

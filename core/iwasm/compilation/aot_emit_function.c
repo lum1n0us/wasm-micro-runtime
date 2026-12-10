@@ -1416,6 +1416,9 @@ aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     uint8 wasm_ret_type;
     uint8 *ext_ret_types = NULL;
     const char *signature = NULL;
+    /* Whether the import is called as a native function directly, without
+       aot_invoke_native() */
+    bool call_native_directly = false;
     bool ret = false;
     char buf[32];
     bool quick_invoke_c_api_import = false;
@@ -1430,6 +1433,13 @@ aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     if (func_idx < import_func_count) {
         func_type = import_funcs[func_idx].func_type;
         signature = import_funcs[func_idx].signature;
+        /* With a signature the pointer parameters are checked and converted
+           here, and the import is called as a native function. A raw native
+           function takes its arguments in an array and needs the runtime to
+           call it, so it is never called directly, but its signature is still
+           used by the runtime to convert the pointer parameters. */
+        call_native_directly =
+            signature && !import_funcs[func_idx].call_conv_raw;
     }
     else {
         func_type =
@@ -1511,7 +1521,18 @@ aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     if (ext_ret_count > 0) {
         ext_ret_types = func_type->types + param_count + 1;
         ext_ret_cell_num = wasm_get_cell_num(ext_ret_types, ext_ret_count);
-        if (ext_ret_cell_num > 64) {
+        if (func_idx < import_func_count && !call_native_directly) {
+            /* The import is called through aot_invoke_native(), and the
+               extra results are read from argv_buf, where the results are
+               one after another from the beginning.  That is how a
+               wasm-c-api import returns them, and the compiler can not tell
+               one at compile time (wamrc never knows what the host links).
+               aot_invoke_native() does not prepare the extra result addresses
+               of a native import, so such an import is not supported here. */
+            cell_num = wasm_value_type_cell_num_internal(
+                func_type->types[param_count], comp_ctx->pointer_size);
+        }
+        if (cell_num + ext_ret_cell_num > 64) {
             aot_set_last_error("prepare extra results's return "
                                "address arguments failed: "
                                "maximum 64 parameter cell number supported.");
@@ -1575,7 +1596,7 @@ aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                native libraries, just check the app offset and buf size, and
                then convert app offset to native addr and call the native func
                directly, no need to call aot_invoke_native to call it */
-            if (signature) {
+            if (call_native_directly) {
                 LLVMValueRef native_addr, native_addr_size;
                 if (signature[i + 1] == '*' || signature[i + 1] == '$') {
                     param_types[j] = INT8_PTR_TYPE;
@@ -1631,8 +1652,14 @@ aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
             ret_type = VOID_TYPE;
         }
 
-        if (!signature) {
-            if (comp_ctx->quick_invoke_c_api_import) {
+        if (!call_native_directly) {
+            /* The JIT links the natives when it loads the module, so an import
+               that is still not linked can only be a wasm-c-api function that
+               the host provides at instantiation.  This does not hold for
+               wamrc, which compiles before the host registers anything, and
+               it never sets the option. */
+            if (comp_ctx->is_jit_mode && comp_ctx->quick_invoke_c_api_import
+                && !import_funcs[func_idx].func_ptr_linked) {
                 uint32 buf_size_needed =
                     sizeof(wasm_val_t) * (param_count + result_count);
 
